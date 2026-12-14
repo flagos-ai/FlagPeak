@@ -1,14 +1,23 @@
 # FlagPeak
 
-This branch adds `fused_recurrent_kda`, the recurrent KDA inference operator
-used by FlagOS/FlagGems for decode and short-sequence execution. It provides a
-portable PyTorch fallback with per-request state, optional Q/K normalization,
-and in-place state updates for serving loops.
+FlagPeak contains a portable PyTorch reference implementation of recurrent
+KDA and an Ascend Triton backend ported from FlagGems-vllm.
 
 ```python
 from flagpeak import fused_recurrent_kda
 output, state = fused_recurrent_kda(q, k, v, gate, beta)
 ```
 
-The reference implementation computes in FP32 and casts output back to the
-value dtype. Vendor-specific kernels can use the same signature.
+The portable reference is available from `flagpeak`. The Ascend implementation
+is exported from `flagpeak.runtime.backend._ascend.FLA` and includes tiled
+decode, speculative decode, variable-length sequences, state-slot indexing,
+and optional in-kernel safe-gate and beta-sigmoid activation paths. It is a
+direct backend port and relies on FlagGems' shared KDA validation/launch
+helpers and the Ascend Triton backend; those dependencies must be installed
+when running on an Ascend NPU.
+
+```python
+from flagpeak.runtime.backend._ascend.FLA import fused_recurrent_kda
+
+output, state = fused_recurrent_kda(q, k, v, gate, beta, initial_state=state)
+```
