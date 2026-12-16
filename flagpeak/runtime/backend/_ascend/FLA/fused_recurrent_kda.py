@@ -20,19 +20,13 @@ times, and hoists ``A_log``/``dt_bias`` out of the loop.
 """
 
 import logging
+import math
 from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 from triton.backends.ascend.driver import NPUUtils
-
-from flaggems_vllm.ops.FLA.fused_recurrent_kda import (
-    _launch_config,
-    _validate_recurrent_kda,
-)
-from flaggems_vllm.runtime import torch_device_fn
-from flaggems_vllm.utils import libentry
 
 logger = logging.getLogger(__name__)
 
@@ -42,12 +36,110 @@ logger = logging.getLogger(__name__)
 _UB_BYTES = 96 * 1024
 
 
+@lru_cache(maxsize=1)
+def _launch_config():
+    """Return the offline-tuned Ascend launch policy.
+
+    Stateful kernels cannot be safely autotuned because replay mutates the
+    live state. These values are therefore intentionally fixed.
+    """
+    return 32, 1, 1
+
+
+@lru_cache(maxsize=128)
+def _validate_metadata(metadata, state_strides, cu_contiguous, scale, inplace):
+    q, k, v, g, beta, state, cu, indices = metadata
+    if len(q[0]) != 4 or k[0] != q[0] or g[0] != q[0]:
+        raise ValueError("q/k/g must share [B,T,H,K] shape")
+    b, t, h, dk = q[0]
+    if len(v[0]) != 4 or v[0][:3] != (b, t, h):
+        raise ValueError("v must have shape [B,T,H,V]")
+    dv = v[0][-1]
+    if h < 1 or not 1 <= dk <= 256 or not 1 <= dv <= 256:
+        raise NotImplementedError("KDA supports positive heads and K,V <= 256")
+    floating = (torch.float16, torch.bfloat16, torch.float32)
+    if q[1] not in floating or k[1] != q[1] or v[1] != q[1]:
+        raise ValueError("q/k/v must share FP16, BF16 or FP32 dtype")
+    if g[1] not in floating or beta[1] not in floating:
+        raise ValueError("g/beta must be floating tensors")
+    if beta[0] not in ((b, t, h), (b, t, h, dv)):
+        raise ValueError("beta must have shape [B,T,H] or [B,T,H,V]")
+    if not isinstance(scale, (float, int)) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError("scale must be finite and positive")
+    n = b
+    if cu is not None:
+        if (
+            b != 1
+            or len(cu[0]) != 1
+            or cu[0][0] < 1
+            or cu[1] not in (torch.int32, torch.int64)
+            or not cu_contiguous
+        ):
+            raise ValueError("Varlen requires B=1 and contiguous integer cu_seqlens[N+1]")
+        n = cu[0][0] - 1
+    if state is None:
+        raise ValueError("KDA decode requires an initial-state buffer")
+    if len(state[0]) != 4 or state[0][1:] != (h, dv, dk) or state[1] != torch.float32:
+        raise ValueError("initial_state must be FP32 [pool,H,V,K]")
+    extent = 1
+    for stride, size in sorted(zip(state_strides, state[0])):
+        if stride <= 0 or (size > 1 and stride < extent):
+            raise ValueError("State must have positive non-overlapping strides")
+        extent = max(extent, stride * size)
+    if indices is None:
+        if inplace and b * t:
+            raise ValueError("In-place KDA requires an explicit state-slot map")
+        if state[0][0] < b * t:
+            raise ValueError("Unindexed KDA requires token-major initial state")
+    else:
+        if (
+            indices[1] not in (torch.int32, torch.int64)
+            or len(indices[0]) not in (1, 2)
+            or indices[0][0] != n
+        ):
+            raise ValueError("State indices must be integer [N] or [N,width]")
+        if len(indices[0]) == 1:
+            if b * t and ((cu is None and t > 1) or (cu is not None and t != n)):
+                raise ValueError("Multi-token KDA requires a 2D state-slot table")
+        elif indices[0][1] < max(1, triton.cdiv(t, max(n, 1))):
+            raise ValueError("State-slot table is too narrow")
+    if not inplace and b != 1:
+        raise NotImplementedError("Non-inplace KDA requires flattened batch one")
+    if any(x is not None and x[2] != q[2] for x in metadata):
+        raise ValueError("All KDA tensors must share the input device")
+    if any(x is not None and x[3] for x in metadata):
+        raise NotImplementedError("Recurrent KDA is inference-only")
+    if b * t and n == 0:
+        raise ValueError("Nonempty input requires at least one sequence")
+    return n
+
+
+def _validate_recurrent_kda(
+    q, k, v, g, beta, scale, initial_state, inplace_final_state,
+    cu_seqlens, ssm_state_indices, kwargs,
+):
+    if kwargs:
+        raise NotImplementedError(f"Unsupported KDA decode arguments: {tuple(kwargs)}")
+    if beta is None:
+        raise ValueError("KDA beta tensor is required")
+    metadata = tuple(
+        (x.shape, x.dtype, x.device, x.requires_grad) if x is not None else None
+        for x in (q, k, v, g, beta, initial_state, cu_seqlens, ssm_state_indices)
+    )
+    return _validate_metadata(
+        metadata,
+        initial_state.stride() if initial_state is not None else (),
+        cu_seqlens.is_contiguous() if cu_seqlens is not None else True,
+        scale,
+        inplace_final_state,
+    )
+
+
 @lru_cache(maxsize=None)
 def _vector_core_count(device_index):
     return NPUUtils().get_aivector_core_num()
 
 
-@libentry()
 @triton.jit(do_not_specialize=["pool", "blocks", "extra", "normalize"])
 def _ascend_recurrent_kda_kernel(
     Q,
@@ -341,7 +433,6 @@ def _ascend_recurrent_kda_kernel(
                     )
 
 
-@libentry()
 @triton.jit(
     do_not_specialize=[
         "scale",
@@ -643,7 +734,7 @@ def fused_recurrent_kda(
         for x in tensors
         if x is not None
     )
-    with torch_device_fn.device(q.device):
+    with torch.npu.device(q.device):
         if (not fast or dk < 64 or dk > 128) and not (
             safe_gate or use_beta_sigmoid_in_kernel or num_accepted_tokens is not None
         ):
